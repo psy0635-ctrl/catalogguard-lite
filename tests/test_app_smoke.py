@@ -5,7 +5,7 @@ import pytest
 
 from clients import catalogguard_api
 from conftest import build_authenticated_app_test, run_authenticated_app_test
-from core import inspection_service
+from core import inspection_service, result_exporter
 from streamlit.testing.v1 import AppTest
 from ui import auth as ui_auth
 
@@ -496,7 +496,8 @@ def test_app_upload_filters_and_downloads_group_category_results(monkeypatch):
         "상품 옵션 조합 중복",
     } & set(results["오류 항목"])
 
-    find_widget(app.selectbox, "검수 상태").select("오류").run(timeout=10)
+    find_widget(app.selectbox, "검수 상태").select("오류")
+    find_widget(app.button, "필터 적용").click().run(timeout=10)
 
     assert len(app.exception) == 0
     assert "현재 조건에 맞는 검수 결과: 6건" in [
@@ -506,7 +507,8 @@ def test_app_upload_filters_and_downloads_group_category_results(monkeypatch):
 
     find_widget(app.selectbox, "오류 항목").select(
         "상품 그룹 카테고리 불일치"
-    ).run(timeout=10)
+    )
+    find_widget(app.button, "필터 적용").click().run(timeout=10)
 
     assert len(app.exception) == 0
     assert "현재 조건에 맞는 검수 결과: 3건" in [
@@ -518,13 +520,15 @@ def test_app_upload_filters_and_downloads_group_category_results(monkeypatch):
         "P003",
     ]
 
-    find_widget(app.text_input, "상품 ID 검색").input("P003").run(timeout=10)
+    find_widget(app.text_input, "상품 ID 검색").input("P003")
+    find_widget(app.button, "필터 적용").click().run(timeout=10)
 
     assert len(app.exception) == 0
     assert "현재 조건에 맞는 검수 결과: 1건" in [
         caption.value for caption in app.caption
     ]
     assert find_result_dataframe(app)["상품 ID"].tolist() == ["P003"]
+    find_widget(app.button, "현재 필터 결과 CSV 준비").click().run(timeout=10)
     result_downloads = [
         download
         for download in app.get("download_button")
@@ -534,6 +538,130 @@ def test_app_upload_filters_and_downloads_group_category_results(monkeypatch):
     assert result_downloads[0].proto.url.endswith(".csv")
     assert len(api_client.create_calls) == 1
     assert api_client.detail_calls == [10]
+
+
+def test_app_result_detail_tracks_filtered_rows_and_clears_on_context_changes(monkeypatch):
+    detail = copy.deepcopy(make_detail_response())
+    detail["results"][2]["reason"] = "문의 qa-user@example.com <b>원문</b>"
+    detail["results"][2]["recommendation"] = "문의 010-0000-1234를 삭제하세요."
+    second_detail = copy.deepcopy(make_detail_response())
+    api_client = FakeInspectionApiClient(detail_responses=[detail, second_detail])
+    monkeypatch.setattr(ui_auth, "get_authenticated_api_client", lambda: api_client)
+
+    exported_frames = []
+    build_csv = result_exporter.build_validation_result_csv
+
+    def record_export(dataframe):
+        exported_frames.append(dataframe.copy())
+        return build_csv(dataframe)
+
+    monkeypatch.setattr(result_exporter, "build_validation_result_csv", record_export)
+    app = run_authenticated_app_test(timeout=10)
+    app.file_uploader[0].upload("products.csv", GROUP_CATEGORY_TEST_CSV, "text/csv").run()
+    find_widget(app.button, "검수 실행 및 이력 저장").click().run()
+    assert len(find_result_dataframe(app)) == 7
+    full_statistics = [frame.value.copy() for frame in app.dataframe[1:4]]
+
+    find_widget(app.button, "현재 필터 결과 CSV 준비").click().run()
+    find_widget(app.text_input, "상품 ID 검색").input("p003").run()
+    assert len(find_result_dataframe(app)) == 7
+    assert exported_frames[-1].equals(find_result_dataframe(app))
+    find_widget(app.button, "필터 적용").click().run()
+    assert len(find_result_dataframe(app)) == 3
+    assert not any(
+        item.proto.label == "현재 필터 결과 CSV 다운로드"
+        for item in app.get("download_button")
+    )
+    find_widget(app.button, "현재 필터 결과 CSV 준비").click().run()
+    assert exported_frames[-1].equals(find_result_dataframe(app))
+    assert exported_frames[-1].iloc[0]["오류 이유"] == "문의 qa*****@example.com <b>원문</b>"
+    assert exported_frames[-1].iloc[0]["수정 권장사항"] == "문의 010-****-1234를 삭제하세요."
+    csv_text = build_csv(exported_frames[-1]).decode("utf-8-sig")
+    assert "qa-user@example.com" not in csv_text
+    assert "010-0000-1234" not in csv_text
+    assert "010-****-1234" in csv_text
+    for expected, frame in zip(full_statistics, app.dataframe[1:4], strict=True):
+        assert expected.equals(frame.value)
+
+    selection = find_widget(app.selectbox, "검수 결과 행 선택")
+    assert selection.value is None
+    selection.set_value(0).run()
+    values = [element.value for element in app.text[1:]]
+    assert values == [
+        "P003", "G001", "오류", "상품 그룹 카테고리 불일치",
+        "문의 qa*****@example.com <b>원문</b>", "문의 010-****-1234를 삭제하세요.", "중간",
+    ]
+    find_widget(app.selectbox, "검수 결과 행 선택").set_value(1).run()
+    assert "카테고리 오류" in [element.value for element in app.text]
+    assert "문의 qa*****@example.com <b>원문</b>" not in [element.value for element in app.text]
+
+    find_widget(app.selectbox, "검수 상태").select("주의")
+    find_widget(app.button, "필터 적용").click().run()
+    assert find_widget(app.selectbox, "검수 결과 행 선택").value is None
+    assert len(find_result_dataframe(app)) == 1
+    find_widget(app.button, "현재 필터 결과 CSV 준비").click().run()
+    assert exported_frames[-1].equals(find_result_dataframe(app))
+    assert set(find_result_dataframe(app)["검수 상태"]) == {"주의"}
+    find_widget(app.selectbox, "오류 항목").select("카테고리 오류")
+    find_widget(app.button, "필터 적용").click().run()
+    assert any("검수 결과가 없습니다" in element.value for element in app.info)
+    assert not any(item.label == "검수 결과 행 선택" for item in app.selectbox)
+    assert not any(
+        item.proto.label == "현재 필터 결과 CSV 다운로드"
+        for item in app.get("download_button")
+    )
+
+    # Reset once from no matches, and once with an active detail selection.
+    find_widget(app.button, "필터 초기화").click().run()
+    find_widget(app.selectbox, "검수 결과 행 선택").set_value(0).run()
+    find_widget(app.button, "필터 초기화").click().run()
+    assert find_widget(app.selectbox, "검수 상태").value == "전체"
+    assert find_widget(app.selectbox, "오류 항목").value == "전체"
+    assert find_widget(app.text_input, "상품 ID 검색").value == ""
+    assert app.session_state["csv_inspection_result_applied_filters"] == ("전체", "전체", "")
+    assert find_widget(app.selectbox, "검수 결과 행 선택").value is None
+    assert len(find_result_dataframe(app)) == 7
+    assert app.dataframe[0].value["product_id"].tolist() == [
+        "P001", "P002", "P003", "P004", "P005", "P006",
+    ]
+    assert app.session_state["saved_inspection_run_id"] == 10
+    assert app.session_state["current_inspection_detail_response"] == detail
+    assert app.session_state["auth_current_role"] == "operator"
+    assert len(api_client.create_calls) == 1
+    assert api_client.detail_calls == [10]
+    assert api_client.submit_calls == api_client.status_calls == []
+
+    find_widget(app.selectbox, "검수 결과 행 선택").set_value(2).run()
+    app.file_uploader[0].upload("new.csv", GROUP_CATEGORY_TEST_CSV + b"\n", "text/csv").run()
+    assert not any(item.label == "검수 결과 행 선택" for item in app.selectbox)
+    find_widget(app.button, "검수 실행 및 이력 저장").click().run()
+    assert find_widget(app.selectbox, "검수 결과 행 선택").value is None
+    assert len(api_client.create_calls) == 2
+    assert api_client.detail_calls == [10, 10]
+    assert not app.exception
+
+
+def test_app_invalid_csv_then_clean_inspection(monkeypatch):
+    detail = make_detail_response()
+    detail["summary"] = {"total_products": 6, "total_issues": 0, "error_count": 0, "warning_count": 0}
+    detail["results"] = []
+    api_client = FakeInspectionApiClient(detail_responses=[detail])
+    monkeypatch.setattr(ui_auth, "get_authenticated_api_client", lambda: api_client)
+    app = run_authenticated_app_test(timeout=10)
+
+    app.file_uploader[0].upload("invalid.csv", b"product_id\nP001\n", "text/csv").run()
+    assert any("필수 컬럼" in element.value for element in app.error)
+    assert not any(item.label == "검수 실행 및 이력 저장" for item in app.button)
+    assert api_client.create_calls == []
+
+    app.file_uploader[0].upload("clean.csv", GROUP_CATEGORY_TEST_CSV, "text/csv").run()
+    find_widget(app.button, "검수 실행 및 이력 저장").click().run()
+    assert {metric.label: metric.value for metric in app.metric} == {
+        "전체 상태": "정상", "전체 상품 수": "6", "전체 문제 수": "0", "오류 수": "0", "주의 수": "0",
+    }
+    assert any("발견된 문제가 없습니다" in element.value for element in app.success)
+    assert not any(item.label == "검수 결과 행 선택" for item in app.selectbox)
+    assert not app.exception
 
 
 def test_app_background_job_posts_once_refreshes_with_get_and_reuses_result_ui(
@@ -601,6 +729,17 @@ def test_app_background_job_posts_once_refreshes_with_get_and_reuses_result_ui(
     }
 
     app.run(timeout=10)
+    assert len(api_client.submit_calls) == 1
+    assert api_client.status_calls == [JOB_ID, JOB_ID]
+    assert api_client.detail_calls == [10]
+
+    find_widget(app.selectbox, "검수 결과 행 선택").set_value(0).run()
+    find_widget(app.button, "필터 초기화").click().run()
+    assert find_widget(app.selectbox, "검수 결과 행 선택").value is None
+    assert app.session_state["async_job_id"] == JOB_ID
+    assert app.session_state["async_job_status"] == "succeeded"
+    assert app.session_state["saved_inspection_run_id"] == 10
+    assert len(find_result_dataframe(app)) == 7
     assert len(api_client.submit_calls) == 1
     assert api_client.status_calls == [JOB_ID, JOB_ID]
     assert api_client.detail_calls == [10]
@@ -1289,7 +1428,7 @@ def test_app_api_error_does_not_show_stale_success_result(monkeypatch):
 def test_legacy_privacy_cached_and_async_results_are_masked_at_display(monkeypatch, background):
     raw = "계좌 123-456-789012 qa-user@example.com 010-0000-0000 000000-3000000"
     masked = "계좌 123-***-***012 qa*****@example.com 010-****-0000 000000-*******"
-    detail = make_detail_response()
+    detail = copy.deepcopy(make_detail_response())
     detail["results"][0]["reason"] = raw
     detail["results"][0]["source_row_number"] = 24
     before = copy.deepcopy(detail)

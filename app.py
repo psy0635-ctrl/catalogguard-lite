@@ -114,6 +114,13 @@ ASYNC_JOB_RESPONSE_STATE_KEY = "async_job_response"
 ASYNC_JOB_ERROR_STATE_KEY = "async_job_error"
 REINSPECTION_BASE_RUN_ID_STATE_KEY = "reinspection_base_run_id"
 REINSPECTION_TARGET_RUN_ID_STATE_KEY = "reinspection_target_run_id"
+CSV_RESULT_STATUS_KEY = "csv_inspection_result_status"
+CSV_RESULT_RULE_KEY = "csv_inspection_result_rule"
+CSV_RESULT_SEARCH_KEY = "csv_inspection_result_search"
+CSV_RESULT_DETAIL_KEY = "csv_inspection_result_detail"
+CSV_RESULT_APPLIED_FILTERS_KEY = "csv_inspection_result_applied_filters"
+CSV_RESULT_DOWNLOAD_READY_KEY = "csv_inspection_result_download_ready"
+DEFAULT_CSV_RESULT_FILTERS = ("전체", "전체", "")
 
 
 def build_api_error_display_message(
@@ -145,7 +152,27 @@ def build_file_hash(file_bytes: bytes) -> str:
     return hashlib.sha256(file_bytes).hexdigest()
 
 
+def clear_csv_result_selection(session_state) -> None:
+    session_state[CSV_RESULT_DETAIL_KEY] = None
+
+
+def clear_csv_result_actions(session_state) -> None:
+    clear_csv_result_selection(session_state)
+    session_state.pop(CSV_RESULT_DOWNLOAD_READY_KEY, None)
+
+
+def reset_csv_result_filters(session_state) -> None:
+    (
+        session_state[CSV_RESULT_STATUS_KEY],
+        session_state[CSV_RESULT_RULE_KEY],
+        session_state[CSV_RESULT_SEARCH_KEY],
+    ) = DEFAULT_CSV_RESULT_FILTERS
+    session_state[CSV_RESULT_APPLIED_FILTERS_KEY] = DEFAULT_CSV_RESULT_FILTERS
+    clear_csv_result_actions(session_state)
+
+
 def clear_current_inspection_result(session_state) -> None:
+    clear_csv_result_actions(session_state)
     for key in (
         "saved_file_hash",
         "saved_inspection_run_id",
@@ -297,6 +324,7 @@ def apply_inspection_save_response(
     ):
         raise ValueError("invalid inspection results")
 
+    clear_csv_result_actions(session_state)
     session_state["saved_file_hash"] = file_hash
     session_state["saved_inspection_run_id"] = inspection_run_id
     session_state[CURRENT_INSPECTION_CREATED_STATE_KEY] = created
@@ -1319,34 +1347,51 @@ def render_uploaded_inspection_result(
     warning_count = summary.get("warning_count", 0)
     overall_status = get_overall_status(error_count, warning_count)
 
-    st.subheader("검수 요약")
-    st.metric("전체 상태", overall_status, border=True)
-    product_col, issue_col, error_col, warning_col = st.columns(4)
-    product_col.metric("전체 상품 수", total_products, border=True)
-    issue_col.metric("전체 문제 수", issue_count, border=True)
-    error_col.metric("오류 수", error_count, border=True)
-    warning_col.metric("주의 수", warning_count, border=True)
+    with st.container(border=True):
+        st.subheader("검수 요약")
+        summary_message = build_validation_summary_message(
+            issue_count,
+            error_count,
+            warning_count,
+        )
+        if error_count > 0:
+            st.error(summary_message)
+        elif warning_count > 0:
+            st.warning(summary_message)
+        else:
+            st.success("검사가 완료되었습니다. 발견된 문제가 없습니다.")
 
-    summary_message = build_validation_summary_message(
-        issue_count,
-        error_count,
-        warning_count,
-    )
-    if error_count > 0:
-        st.error(summary_message)
-    elif warning_count > 0:
-        st.warning(summary_message)
-    else:
-        st.success("검사가 완료되었습니다. 발견된 문제가 없습니다.")
+        status_col, product_col, issue_col, error_col, warning_col = st.columns(5)
+        status_col.metric("전체 상태", overall_status, border=True)
+        product_col.metric("전체 상품 수", total_products, border=True)
+        issue_col.metric("전체 문제 수", issue_count, border=True)
+        error_col.metric("오류 수", error_count, border=True)
+        warning_col.metric("주의 수", warning_count, border=True)
 
     result_df = build_history_detail_dataframe(detail_response.get("results", []))
-    render_inspection_statistics(
-        result_df,
-        expected_total_issues=issue_count,
-    )
+    with st.container(border=True):
+        render_inspection_statistics(result_df, expected_total_issues=issue_count)
     if issue_count <= 0:
         return
 
+    # The history helper already masks reasons. Protect recommendation text
+    # on the CSV tab's output copy and keep the original rows for the worksheet.
+    result_df["수정 권장사항"] = result_df["수정 권장사항"].map(
+        lambda value: mask_inspection_reason(value) if isinstance(value, str) else value
+    )
+    source_filename = (
+        detail_response.get("source_filename") or fallback_source_filename
+    )
+    with st.container(border=True):
+        filtered_result_df = render_csv_result_table(result_df, source_filename)
+    render_csv_result_detail(filtered_result_df)
+
+    with st.container(border=True):
+        st.subheader("수정 작업")
+        render_csv_correction_worksheet(detail_response, source_filename)
+
+
+def render_csv_result_table(result_df: pd.DataFrame, source_filename: str) -> pd.DataFrame:
     rule_options = [
         "전체",
         *sorted(
@@ -1357,13 +1402,46 @@ def render_uploaded_inspection_result(
     ]
 
     st.subheader("검수 결과")
-    filter_col1, filter_col2, filter_col3 = st.columns(3)
-    with filter_col1:
-        status_filter = st.selectbox("검수 상태", ["전체", "오류", "주의"])
-    with filter_col2:
-        rule_filter = st.selectbox("오류 항목", rule_options)
-    with filter_col3:
-        product_id_query = st.text_input("상품 ID 검색", placeholder="예: P003")
+    state = st.session_state
+    applied_filters = state.get(
+        CSV_RESULT_APPLIED_FILTERS_KEY, DEFAULT_CSV_RESULT_FILTERS
+    )
+    if applied_filters[1] not in rule_options:
+        applied_filters = (applied_filters[0], "전체", applied_filters[2])
+        state[CSV_RESULT_APPLIED_FILTERS_KEY] = applied_filters
+        clear_csv_result_actions(state)
+    if state.get(CSV_RESULT_RULE_KEY, "전체") not in rule_options:
+        state[CSV_RESULT_RULE_KEY] = "전체"
+
+    with st.form("csv_inspection_result_filters", border=False):
+        filter_col1, filter_col2, filter_col3 = st.columns(3)
+        with filter_col1:
+            status_input = st.selectbox(
+                "검수 상태", ["전체", "오류", "주의"], key=CSV_RESULT_STATUS_KEY,
+            )
+        with filter_col2:
+            rule_input = st.selectbox("오류 항목", rule_options, key=CSV_RESULT_RULE_KEY)
+        with filter_col3:
+            query_input = st.text_input(
+                "상품 ID 검색", placeholder="예: P003", key=CSV_RESULT_SEARCH_KEY,
+            )
+        apply_filters = st.form_submit_button("필터 적용")
+        st.form_submit_button(
+            "필터 초기화", on_click=reset_csv_result_filters, args=(state,),
+        )
+
+    if apply_filters:
+        applied_filters = (status_input, rule_input, query_input.strip())
+        state[CSV_RESULT_APPLIED_FILTERS_KEY] = applied_filters
+        clear_csv_result_actions(state)
+    status_filter, rule_filter, product_id_query = applied_filters
+    applied_label = (
+        f"적용된 필터　검수 상태 {status_filter} · 오류 항목 {rule_filter} · "
+        f"상품 ID {mask_inspection_reason(product_id_query) or '전체'}"
+    )
+    # Clear the prior download before sending deltas for the new table.
+    download_slot = st.empty()
+    st.text(applied_label)
 
     filtered_result_df = filter_result_dataframe(
         result_df,
@@ -1373,9 +1451,6 @@ def render_uploaded_inspection_result(
     )
 
     st.caption(f"현재 조건에 맞는 검수 결과: {len(filtered_result_df)}건")
-    source_filename = (
-        detail_response.get("source_filename") or fallback_source_filename
-    )
     if filtered_result_df.empty:
         st.info("선택한 조건에 맞는 검수 결과가 없습니다.")
     else:
@@ -1385,13 +1460,64 @@ def render_uploaded_inspection_result(
             width="stretch",
             hide_index=True,
         )
-        st.download_button(
-            "현재 필터 결과 CSV 다운로드",
-            data=build_validation_result_csv(filtered_result_df),
-            file_name=build_result_filename(source_filename),
-            mime="text/csv",
-        )
+        with download_slot.container():
+            if st.button("현재 필터 결과 CSV 준비", key="csv_inspection_prepare_download"):
+                state[CSV_RESULT_DOWNLOAD_READY_KEY] = True
+            if state.get(CSV_RESULT_DOWNLOAD_READY_KEY):
+                st.download_button(
+                    "현재 필터 결과 CSV 다운로드",
+                    data=build_validation_result_csv(filtered_result_df),
+                    file_name=build_result_filename(source_filename),
+                    mime="text/csv",
+                    on_click="ignore",
+                )
+    return filtered_result_df
 
+
+def render_csv_result_detail(filtered_result_df: pd.DataFrame) -> None:
+    if filtered_result_df.empty:
+        return
+
+    # The filtered table has a fresh RangeIndex. Keep its row position as the
+    # widget value so even identical product IDs and rule names are distinct.
+    columns = ["상품 ID", "검수 상태", "오류 항목"]
+    labels = [
+        f"{position}. " + " · ".join(
+            str(mask_inspection_reason(value) or "—") if isinstance(value, str) else "—"
+            for value in values
+        )
+        for position, values in enumerate(
+            filtered_result_df[columns].itertuples(index=False, name=None), start=1
+        )
+    ]
+    with st.container(border=True):
+        st.subheader("검수 상세")
+        selected_row = st.selectbox(
+            "검수 결과 행 선택",
+            range(len(filtered_result_df)),
+            index=None,
+            placeholder="현재 결과에서 행을 선택하세요",
+            format_func=labels.__getitem__,
+            key=CSV_RESULT_DETAIL_KEY,
+        )
+        if selected_row is None or not 0 <= selected_row < len(filtered_result_df):
+            return
+
+        row = filtered_result_df.iloc[selected_row]
+        for column in (
+            "상품 ID", "상품 그룹 ID", "검수 상태", "오류 항목",
+            "오류 이유", "수정 권장사항", "위험 수준",
+        ):
+            value = row[column]
+            # The CSV tab's output frame already masks both free-text fields.
+            if column not in ("오류 이유", "수정 권장사항") and isinstance(value, str):
+                value = mask_inspection_reason(value)
+            with st.container(gap=None):
+                st.caption(column)
+                st.text(value if isinstance(value, str) and value else "—")
+
+
+def render_csv_correction_worksheet(detail_response: dict, source_filename: str) -> None:
     try:
         correction_worksheet_csv = build_correction_worksheet_csv(
             detail_response.get("results", [])
@@ -1425,16 +1551,14 @@ def render_correction_reinspection_start(detail_response: dict) -> None:
         "Correction Worksheet를 참고해 원본 상품 CSV를 수정한 뒤, 수정된 CSV 파일을 "
         "직접 선택해 다시 검수합니다. Worksheet 파일 자체는 업로드하지 마세요."
     )
-    if st.button(
+    st.button(
         "수정 후 재검수",
         key="start_correction_reinspection",
         type="secondary",
-    ):
-        start_correction_reinspection(
-            st.session_state,
-            baseline_run_id=inspection_run_id,
-        )
-        st.rerun()
+        on_click=start_correction_reinspection,
+        args=(st.session_state,),
+        kwargs={"baseline_run_id": inspection_run_id},
+    )
 
 
 def render_reinspection_comparison_call_to_action() -> None:
@@ -1534,6 +1658,27 @@ def render_inspection_copilot(detail_response: dict) -> None:
 
 
 def render_csv_inspection_tab() -> None:
+    with st.container(border=True):
+        st.subheader("CSV 업로드")
+        upload_result = render_csv_inspection_upload()
+    if upload_result is None:
+        return
+    detail_response, source_filename = upload_result
+    reinspection_outcome = complete_correction_reinspection(
+        st.session_state,
+        target_run_id=int(detail_response["inspection_run_id"]),
+    )
+    render_uploaded_inspection_result(
+        detail_response, fallback_source_filename=source_filename,
+    )
+    if reinspection_outcome == "same_run":
+        st.info("수정된 내용이 없어 기존 검수 결과가 재사용되었습니다.")
+    elif reinspection_outcome == "ready":
+        render_reinspection_comparison_call_to_action()
+    render_inspection_copilot(detail_response)
+
+
+def render_csv_inspection_upload() -> tuple[dict, str] | None:
     baseline_run_id = st.session_state.get(REINSPECTION_BASE_RUN_ID_STATE_KEY)
     is_reinspection = type(baseline_run_id) is int and baseline_run_id > 0
     if is_reinspection:
@@ -1575,8 +1720,10 @@ def render_csv_inspection_tab() -> None:
     uploaded_file = st.file_uploader(
         "수정한 상품 CSV 파일 업로드" if is_reinspection else "CSV 파일 업로드",
         type=["csv"],
-        key="correction_reinspection_file" if is_reinspection else None,
+        key="correction_reinspection_file" if is_reinspection else "csv_inspection_file",
         max_upload_size=MAX_UPLOAD_SIZE_BYTES // (1024 * 1024),
+        on_change=clear_csv_result_actions,
+        args=(st.session_state,),
     )
 
     # 파일이 없으면 아래 검사 코드를 실행하지 않고 CSV 탭 렌더링만 마칩니다.
@@ -1622,20 +1769,8 @@ def render_csv_inspection_tab() -> None:
             content_type=getattr(uploaded_file, "type", None) or "text/csv",
         )
     if detail_response is None:
-        return
-    reinspection_outcome = complete_correction_reinspection(
-        st.session_state,
-        target_run_id=int(detail_response["inspection_run_id"]),
-    )
-    render_uploaded_inspection_result(
-        detail_response,
-        fallback_source_filename=uploaded_file.name,
-    )
-    if reinspection_outcome == "same_run":
-        st.info("수정된 내용이 없어 기존 검수 결과가 재사용되었습니다.")
-    elif reinspection_outcome == "ready":
-        render_reinspection_comparison_call_to_action()
-    render_inspection_copilot(detail_response)
+        return None
+    return detail_response, uploaded_file.name
 
 
 def render_inspection_history_tab() -> None:
@@ -2139,6 +2274,7 @@ def main() -> None:
     render_auth_sidebar()
 
     if not is_authenticated():
+        clear_csv_result_actions(st.session_state)
         clear_async_etl_session(st.session_state)
         st.session_state.pop("etl_quality_alert_preview", None)
         st.info("좌측 사이드바에서 로그인한 뒤 이용해 주세요.")
