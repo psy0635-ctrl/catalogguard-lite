@@ -220,6 +220,30 @@ def test_apply_inspection_save_response_returns_duplicate_message_and_updates_st
     assert session_state["current_inspection_detail_response"] == make_detail_response()
 
 
+def test_saving_a_new_result_for_the_same_upload_clears_selected_detail(app_module):
+    file_hash = app_module.build_file_hash(b"product_id,price\nP001,1000\n")
+    old_detail = {**make_detail_response(), "inspection_run_id": 41}
+    session_state = {
+        app_module.CURRENT_UPLOAD_FILE_HASH_STATE_KEY: file_hash,
+        "saved_file_hash": file_hash,
+        "saved_inspection_run_id": 41,
+        app_module.CURRENT_INSPECTION_DETAIL_STATE_KEY: old_detail,
+        app_module.CSV_RESULT_DETAIL_KEY: 0,
+    }
+    detail = make_detail_response()
+    app_module.apply_inspection_save_response(
+        session_state,
+        file_hash=file_hash,
+        response={"inspection_run_id": 42, "created": True},
+        detail_response=detail,
+    )
+
+    assert session_state[app_module.CSV_RESULT_DETAIL_KEY] is None
+    assert session_state[app_module.CURRENT_UPLOAD_FILE_HASH_STATE_KEY] == file_hash
+    assert session_state["saved_inspection_run_id"] == 42
+    assert session_state[app_module.CURRENT_INSPECTION_DETAIL_STATE_KEY] == detail
+
+
 def test_render_inspection_button_posts_once_fetches_detail_and_stores_server_result(
     app_module,
     monkeypatch,

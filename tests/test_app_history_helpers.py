@@ -1,6 +1,7 @@
 import copy
 import importlib
 import sys
+from contextlib import nullcontext
 from datetime import date
 from types import SimpleNamespace
 
@@ -119,6 +120,21 @@ class FakeAppStreamlit:
         self.columns_calls.append(specification)
         return tuple(FakeStreamlitColumn(self, index) for index in range(count))
 
+    def container(self, **kwargs):
+        return nullcontext()
+
+    def form(self, key, **kwargs):
+        return nullcontext()
+
+    def form_submit_button(self, label, **kwargs):
+        return False
+
+    def text(self, message):
+        self.call_log.append(("text", message))
+
+    def empty(self):
+        return self
+
     def dataframe(self, dataframe, **kwargs):
         self.dataframes.append(
             (self.active_column, dataframe.copy(deep=True), kwargs.copy())
@@ -139,7 +155,8 @@ class FakeAppStreamlit:
         return options[index]
 
     def selectbox(self, label, options, **kwargs):
-        return self.selectbox_values.get(label, options[0])
+        index = kwargs.get("index", 0)
+        return self.selectbox_values.get(label, None if index is None else options[index])
 
     def text_input(self, label, **kwargs):
         return self.text_input_values.get(label, "")
@@ -1449,6 +1466,7 @@ def test_render_csv_inspection_tab_passes_unfiltered_results_to_statistics(
         session_state={"existing_state": True},
         selectbox_values={"검수 상태": "오류", "오류 항목": "전체"},
     )
+    monkeypatch.setattr(fake_st, "form_submit_button", lambda label, **kwargs: label == "필터 적용")
     detail_response = {
         "inspection_run_id": 11,
         "created": True,
