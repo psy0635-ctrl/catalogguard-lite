@@ -2,21 +2,56 @@
 
 # CatalogGuard Lite
 
+공급사 상품 CSV의 오류를 검수하고 표준화하여 거부 행을 분리한 뒤, 검증된 데이터를 staging에 적재하고 운영 상품 반영을 통제하는 Python/FastAPI 기반 데이터 품질 도구입니다.
+
+**한눈에 보기**
+
+- **비동기 CSV ETL**: 요청 접수와 적재 실행을 분리하고, Redis broker·Celery Worker·PostgreSQL을 통해 작업 상태와 적재 배치를 연결합니다. 공유 입력 볼륨이 필요하며 Streamlit 비동기 설정은 기본값이 꺼져 있습니다. [구현 PR #156](https://github.com/psy0635-ctrl/catalogguard-lite/pull/156) · [화면 PR #157](https://github.com/psy0635-ctrl/catalogguard-lite/pull/157)
+- **중복 적재 방어**: 2026-12-18 격리된 실제 로컬 스택에서 합성 CSV 4행 중 정상 적재 2행·변환 거부 2행을 확인했습니다. 동일 파일·프로필 버전 재제출 후에도 배치 1개와 staging 2행·reject 2행을 유지했습니다. [검증·한계](#2026-12-18-코드-기준과-검증) · [회귀 테스트 PR #158](https://github.com/psy0635-ctrl/catalogguard-lite/pull/158)
+- **검수 화면의 데이터 일관성**: Fake API·합성 CSV 회귀에서 검색 입력 직후 표 3건과 CSV 7건의 불일치를 재현하고, 확정 필터·CSV 준비 및 상세 선택 상태를 정리해 데이터 일관성을 보강했습니다. 오류 사유·수정 권장사항의 출력 마스킹도 보강했습니다. [PR #161](https://github.com/psy0635-ctrl/catalogguard-lite/pull/161)
+
+**핵심 스택:** Python · FastAPI · PostgreSQL · SQLAlchemy · Alembic · Redis · Celery · Streamlit · Docker · GitHub Actions
+
+**빠른 탐색:** [설치](#12-설치-방법) · [FastAPI 실행](#16-fastapi-실행-방법) · [Streamlit 실행](#17-streamlit-실행-방법) · [비동기 CSV ETL](#웹-csv-etl-비동기-실행) · [실행 런북](docs/demo_runbook.md#e-optional-비동기-웹-csv-etl) · [상세 포트폴리오](docs/portfolio_project.md)
+
+로컬 시연은 [런북의 준비 단계](docs/demo_runbook.md#2-시연-전-준비)와 비동기 ETL 절의 격리 조건을 확인한 후 진행하세요. Compose 프로젝트·포트·볼륨뿐 아니라 기본 API·Worker 이미지 태그가 다른 프로젝트와 공유되는지도 확인해야 합니다.
+
 상품 카탈로그 CSV를 업로드해 누락, 형식 오류, 중복, 가격 이상치, 카테고리 불일치, 금지어와 개인정보 의심 정보를 검사하고, 검수 결과를 저장·검색·조회·다운로드하는 Python·FastAPI + PostgreSQL 기반 MVP입니다. Streamlit은 CSV 업로드 검증·검수 결과 화면, 공급사 CSV 또는 XLSX와 허용된 ETL 프로필을 선택해 웹에서 바로 ETL을 실행하는 화면, ETL 적재 이력과 선택한 batch의 운영 상품 반영 흐름을 담당합니다. JSON 프로필 기반 공급사 CSV ETL과 PostgreSQL staging 적재는 기존 CLI로도 계속 실행할 수 있으며, Streamlit에서 시작한 웹 ETL도 FastAPI를 거쳐 같은 ETL Pipeline과 staging 적재 함수를 재사용합니다. FastAPI는 웹 ETL 실행·ETL 조회·promotion preview·승인된 promotion API를 제공합니다. promotion은 미리보기, 변경 전후 확인, 사용자 승인, preview hash 재검증을 거쳐 운영 상품을 insert/update하고 run과 append-only audit을 저장합니다.
 
 ETL 프로필의 **정의와 버전 archive**는 계속 `config/etl`의 버전별 JSON archive와 코드 registry가 source of truth입니다. PostgreSQL에 두는 것은 두 가지뿐입니다. 신규 ETL 실행에 실제로 적용할 **runtime current-state**(`etl_profile_activations`, 프로필당 row 0 또는 1)와, **성공한 운영 명령의 append-only 이력**(`etl_profile_activation_events`)입니다. 덕분에 재배포 없이 보존된 버전 중 하나를 활성화하거나 신규 실행을 비활성화할 수 있고, 그 뒤에 "누가 어떤 명령을 실행했는가"도 따로 남습니다. viewer는 상태와 이력을 조회하고, operator는 `PUT /api/v1/etl-profiles/{profile_id}/activation`과 Streamlit `ETL 프로필 운영 관리` 화면에서 변경하거나 `DELETE`로 runtime override를 지워 배포 기본값으로 되돌립니다. 프로필 JSON 자체를 편집하거나 새 프로필을 등록하는 기능은 아닙니다.
 
 ## 1. 현재 상태와 최근 검증
 
+### 2026-12-18 코드 기준과 검증
+
+- 최신 공식 Release는 2026-09-15 발행된 [v0.3.0](https://github.com/psy0635-ctrl/catalogguard-lite/releases/tag/v0.3.0)입니다. 이후의 미출시 기능은 아래 검증 기준 소스에 포함되며 Release로 소급하지 않습니다.
+- **코드·검증 기준 SHA**: [a6e24dde0f1d3409acddc9081f8c9ea79db6eb91](https://github.com/psy0635-ctrl/catalogguard-lite/commit/a6e24dde0f1d3409acddc9081f8c9ea79db6eb91) (2026-12-18 확인). Alembic single head `20261119_0021`, `INSPECTION_VERSION = "18"`, FastAPI 애플리케이션 버전 `0.1.0`은 각각 다른 버전 기준입니다.
+- 기준 SHA의 [main push CI](https://github.com/psy0635-ctrl/catalogguard-lite/actions/runs/50059471380)는 5/5 jobs success입니다. 기본 pytest **3,953 passed / 19 skipped / 23 deselected**, 별도 실제 비동기 상품 검수 E2E **1 passed**, ETL Chromium 및 reconciliation JSON 무결성 검사 성공을 각각 기록합니다. 서로 다른 실행 수치는 합산하지 않습니다.
+
+같은 코드 기준의 2026-12-18 격리 로컬 실증에서는 실제 FastAPI·Redis broker·Celery Worker·PostgreSQL·Streamlit과 Chromium을 사용했습니다. 다음 결과는 합성 CSV를 사용한 정상 흐름·입구 검증 범위입니다.
+
+| 독립 로컬 검증 | 최초 제출 | 동일 CSV·프로필 버전 재제출 | 빈 CSV 접수 거부 후 |
+|---|---:|---:|---:|
+| 작업 수 | 1 | 2 | 2 |
+| 적재 배치 수 | 1 | 1 | 1 |
+| staging 행 / reject 행 | 2 / 2 | 2 / 2 | 2 / 2 |
+| 신규 배치 생성·접수 결과 | `created=true` | `created=false` | HTTP 400 (`invalid_upload`) |
+
+UI·API·DB에서 전체 입력 4행·정상 적재 2행·거부 2행과 같은 적재 배치의 연결을 확인했습니다. PostgreSQL의 Alembic current/head는 `20261119_0021`, health/ready는 HTTP 200, operator 인증과 실제 Worker 연결도 확인했습니다. ETL 상태는 PostgreSQL `etl_jobs`, Redis는 broker이며, 별도 비동기 상품 검수는 Redis TTL 작업 상태와 PostgreSQL 검수 결과를 사용합니다. HTTP 202는 [API 코드 계약](https://github.com/psy0635-ctrl/catalogguard-lite/blob/a6e24dde0f1d3409acddc9081f8c9ea79db6eb91/api/routes/etl_loads.py#L1412-L1470)이고 실제 UI에서는 대기·성공 상태와 같은 작업 ID의 GET을 확인했습니다(POST 202 응답·running 화면은 미캡처). 동일 입력 배치 멱등성의 확인 범위이며 broker 재전달·동시성의 전체 exactly-once 보장이나 대용량 처리·운영 배포·운영 DB migration·강제 장애 복구의 검증 결과는 아닙니다. [기술 문서 6.32](docs/portfolio_project.md#632-비동기-웹-csv-etl) · [시연 런북](docs/demo_runbook.md#e-optional-비동기-웹-csv-etl)
+
+### 기존 Release 및 역사적 검증 기준
+
 [v0.2.0](https://github.com/psy0635-ctrl/catalogguard-lite/releases/tag/v0.2.0)의 대상 커밋은 `29abc4aff8825074f7cd3feab6d370bd9b3f0e4e`입니다. v0.2.0에서는 기존 규칙 기반 검수 흐름에 **Correction Worksheet 후속 재검수**와 저장된 결과를 설명하는 **읽기 전용 Inspection Copilot**을 더했습니다. 이후에는 새 사용자 기능보다 실제 오류, transaction, 데이터 무결성, 오류 처리와 회귀 문제를 우선해 유지개발합니다.
 
 v0.3.0 기준으로는 기존 OpenAI 경로를 유지하면서 optional OpenAI / Ollama provider 선택과 Local Ollama Two-Phase Inspection Copilot을 추가했습니다. Local Ollama 경로는 v0.2.0의 OpenAI-only Copilot에는 포함되지 않았습니다.
 
-최신 공식 Release는 **[v0.3.0](https://github.com/psy0635-ctrl/catalogguard-lite/releases/tag/v0.3.0)**입니다. 2026-11-02 확인 기준 공식 main은 [`b5f7ed560dfce4b19c611bccbfe5ce9735483b52`](https://github.com/psy0635-ctrl/catalogguard-lite/commit/b5f7ed560dfce4b19c611bccbfe5ce9735483b52)입니다. v0.3.0 이후의 미출시 변경으로 inspection 관계 행 명시 저장, schema-aware `/ready`, CSV/XLSX Web ETL·저장 전 Preflight, Golden Rule Quality Regression, 개인정보 출력 보호 Version 18, 상품 동기화 차이 상태별 전체 CSV·JSON 다운로드와 오프라인 무결성 검증기를 포함합니다. Alembic 단일 head는 `20260915_0020`, `INSPECTION_VERSION`은 `18`, FastAPI 애플리케이션 버전은 `0.1.0`이며 Release 버전과 구분합니다. 이 기능들을 v0.3.0에 포함된 것으로 소급하지 않습니다.
+2026-11-02 당시 최신 공식 Release는 **[v0.3.0](https://github.com/psy0635-ctrl/catalogguard-lite/releases/tag/v0.3.0)**입니다. 2026-11-02 확인 기준 공식 main은 [`b5f7ed560dfce4b19c611bccbfe5ce9735483b52`](https://github.com/psy0635-ctrl/catalogguard-lite/commit/b5f7ed560dfce4b19c611bccbfe5ce9735483b52)입니다. v0.3.0 이후의 미출시 변경으로 inspection 관계 행 명시 저장, schema-aware `/ready`, CSV/XLSX Web ETL·저장 전 Preflight, Golden Rule Quality Regression, 개인정보 출력 보호 Version 18, 상품 동기화 차이 상태별 전체 CSV·JSON 다운로드와 오프라인 무결성 검증기를 포함합니다. 당시 Alembic 단일 head는 `20260915_0020`, `INSPECTION_VERSION`은 `18`, FastAPI 애플리케이션 버전은 `0.1.0`이며 Release 버전과 구분합니다. 이 기능들을 v0.3.0에 포함된 것으로 소급하지 않습니다.
 
 [11월 2일 main 검증](#2026-11-02-오프라인-무결성-검증과-main-확인)에 코드 검증 근거를, 아래 날짜별 절에는 당시 결과를 보존했습니다. [Release 준비 상태 분석](docs/release_readiness_post149_20261102.md)은 v0.3.0 이후 **68개 커밋·112개 변경 파일(신규 18, 수정 94)**과 마이그레이션·의존성·운영 미검증 사항을 구분합니다.
 
 **2026-11-04 운영 진단:** Railway는 `Trial expired`이며 FastAPI·Postgres 모두 `Offline`, 활성 배포는 없습니다. `postgres-volume`에 삭제 예정 경고가 있고 Backups는 `No Backups`입니다. 정확한 삭제 시각·데이터 무결성·외부 백업·운영 DB Revision·Streamlit 배포 SHA는 미확인입니다. 데이터가 이미 소실됐다는 뜻은 아니며, **v0.4.0 Release 발행과 운영 재배포는 보류**합니다. [직접 확인·과거 기록·미확인 사항](docs/release_readiness_post149_20261102.md#운영-배포-상태-2026-11-04-진단)을 구분해 기록했습니다.
+
+위 운영 진단은 2026-11-04 당시 기록입니다. 2026-12-18 검증은 로컬 격리 환경에서 수행했으며 현재 Railway 운영 상태·배포 SHA·운영 DB migration은 다시 확인하지 않았습니다.
 
 ### 2026-11-02 오프라인 무결성 검증과 main 확인
 
@@ -130,7 +165,7 @@ CatalogGuard Lite는 상품 운영자가 CSV로 관리하는 상품 목록을 �
 - 필터 적용 전 전체 결과 기준 오류 항목별·위험 수준별 발생 건수와 문제가 많은 상품 TOP 5 통계
 - CSV 검수 화면과 검수 이력 상세 화면의 공통 통계 UI
 - 문제 0건, 통계 생성 실패, 검수 요약과 상세 건수 불일치 시 안전한 안내
-- 현재 필터 결과 CSV 다운로드
+- 명시적으로 적용된 필터 결과를 표와 CSV에 함께 사용하며, 필터 변경 시 준비된 다운로드 상태를 초기화하는 CSV 준비·다운로드
 - 원본 논리 행별 검수 issue와 수정 권장사항을 묶은 수정 작업표 CSV 다운로드
 - Correction Worksheet를 기준 실행으로 두고, 사용자가 직접 수정한 원본 상품 CSV를 다시 검수한 뒤 기존 실행 비교로 연결
 - 저장된 검수 요약, source row issue, Correction Worksheet 개요, 실행 비교만 설명하는 읽기 전용 Inspection Copilot
@@ -181,8 +216,9 @@ CatalogGuard Lite는 상품 운영자가 CSV로 관리하는 상품 목록을 �
 - `GET /api/v1/etl-profiles?include_inactive=true` 관리 목록. 실행 selector용 기본 목록은 지금 실행 가능한 프로필만 반환하고, 관리 화면은 비활성 프로필까지 포함해 다시 활성화할 수 있게 합니다
 - Deactivate ≠ Delete: 비활성화는 신규 ETL 실행(업로드·S3·HTTP feed·Airflow)만 막고 과거 적재 이력·staging 조회·품질 요약/추이/관찰·동기화 차이·promotion/rollback 이력·버전 archive는 그대로 유지합니다
 - Airflow HTTP feed DAG는 effective activation을 feed fetch 전에 확인하며, inactive profile은 `read_http_feed_csv()`를 호출하지 않고 전용 non-retryable 실패 `etl_profile_inactive`로 끝납니다
-- `POST /api/v1/etl-loads`로 업로드 CSV와 profile_id를 받아 기존 `run_pipeline()`·`load_standard_csv()`를 그대로 실행하고 PostgreSQL staging까지 적재
+- 동기 `POST /api/v1/etl-loads`로 업로드 CSV/XLSX와 profile_id를 받아 기존 `run_pipeline()`·`load_standard_csv()`를 그대로 실행하고 PostgreSQL staging까지 적재
 - 동일한 원본 파일 해시·프로필 이름·버전의 웹 ETL 요청은 새 배치를 만들지 않고 기존 배치를 `created=false`로 재사용
+- 선택적 비동기 웹 CSV ETL(`POST /api/v1/etl-jobs`, `GET /api/v1/etl-jobs/{job_id}`): 접수 후 Redis broker·Celery Worker에서 같은 ETL 로직을 실행하며 PostgreSQL `etl_jobs`에서 상태·배치 연결 조회. 대기·실행 중 제출 버튼 비활성, 같은 ID GET 폴링 및 수동 조회 복구
 - 웹 ETL 성공 후 ETL 적재 이력 캐시만 자동 무효화하고, 운영 상품 반영은 사용자가 이력에서 batch를 선택해 별도로 진행
 - `GET /api/v1/etl-loads/{id}/catalog-reconciliation`과 Streamlit `상품 동기화 차이` 영역에서 선택한 ETL 배치와 현재 운영 카탈로그를 공급사·상품 식별자 기준으로 비교해 신규/변경/동일/이번 배치 미관측 건수와 필드별 변경 건수를 조회(정상 staging 상품 기준의 읽기 전용 보고서이며, 미관측 상품을 자동 삭제 후보로 다루지 않음. [Catalog Reconciliation Report](docs/catalog_reconciliation.md))
 - 상품 동기화 차이의 전체·신규·변경·동일·이번 배치 미관측 중 선택한 상태의 **전체 상품 CSV와 JSON 무결성 보고서 다운로드**, Python CLI의 오프라인 대응 검증. 화면 한 페이지 50건을 넘어 최대 5,000건까지 수동 준비하며, 배치·상태·페이지 변경이나 재조회·준비 실패 시 이전 다운로드를 제거합니다.
@@ -525,6 +561,8 @@ FastAPI GET /api/v1/etl-loads/{etl_load_run_id}
 -> PostgreSQL
 ```
 
+비동기 CSV 경로에서는 FastAPI가 접수 트랜잭션 안에서 advisory transaction lock·job row 등록·공유 입력 파일 저장·Redis publish를 수행합니다. Worker는 같은 잠금으로 접수 결과를 확인하고 job row lock을 사용하며, 기존 ETL 적재와 성공 상태를 한 PostgreSQL 외부 트랜잭션에서 확정합니다. Streamlit은 같은 작업 ID의 GET으로 상태를 조회하고 성공 시 기존 배치 상세 API를 사용합니다. [비동기 API 및 실행 조건](#웹-csv-etl-비동기-실행)
+
 Streamlit의 `ETL 적재 이력` 탭에서 배치 목록·상세·상품 조회 부분은 이 읽기 전용 API를 사용한다. 목록은 화면에서 10건씩 표시하고 파일명·프로필명 검색을 함께 적용할 수 있으며, 선택한 배치의 상세 화면에서는 input/output SHA-256 전체 값과 staging 상품을 20건씩 표시한다. `sale_price`, `description`, `seller`가 `null`인 상품도 빈 값으로 안전하게 표시한다. 운영 상품 반영은 별도의 promotion POST API를 호출한다.
 
 ```text
@@ -538,7 +576,7 @@ ETL 적재 이력 탭
 -> 상품 이전·다음 페이지
 ```
 
-화면은 `CatalogGuardApiClient`를 통해서만 API를 호출하며 DB에 직접 연결하지 않는다. 웹 ETL 실행도 `POST /api/v1/etl-loads`를 통한 API 호출이며, Streamlit이 파일을 직접 PostgreSQL에 적재하지는 않는다. Streamlit rerun 사이에는 정상 응답과 선택 상태를 session state로 유지하고, 검색·배치·상품 페이지가 바뀌면 관련 상태를 초기화한다. 상세 API가 실패한 뒤 같은 화면 rerun에서 동일 요청을 반복하지 않으며, 존재하지 않는 배치는 404와 request ID를 함께 안내한다.
+화면은 `CatalogGuardApiClient`를 통해서만 API를 호출하며 DB에 직접 연결하지 않는다. 동기 웹 ETL은 `POST /api/v1/etl-loads`, 비동기 CSV ETL은 `POST /api/v1/etl-jobs`를 통한 API 호출이며, Streamlit이 파일을 직접 PostgreSQL에 적재하지는 않는다. Streamlit rerun 사이에는 정상 응답과 선택 상태를 session state로 유지하고, 검색·배치·상품 페이지가 바뀌면 관련 상태를 초기화한다. 상세 API가 실패한 뒤 같은 화면 rerun에서 동일 요청을 반복하지 않으며, 존재하지 않는 배치는 404와 request ID를 함께 안내한다.
 
 검수 이력 탭의 전체 요약 CSV 다운로드는 같은 목록 API를 재사용합니다. 화면에 보이는 현재 페이지 10건만 쓰지 않고, 사용자가 `CSV 다운로드 준비` 버튼을 누르면 검색 버튼으로 확정된 파일명·날짜·상태 조건을 유지한 채 `limit=100`, `offset=0`부터 반복 조회해 전체 결과를 모은 뒤 CSV로 변환합니다.
 
@@ -606,6 +644,8 @@ FastAPI (인증·RBAC 통과 후 작업 등록)
 로그인하지 않았거나 토큰이 유효하지 않으면 401을, 로그인은 됐지만 역할이 부족하면 403을 반환합니다. 자세한 endpoint별 권한 표는 18장을 참고하세요.
 
 ## 6. 실행 화면
+
+아래 이미지 6개는 저장소에 2026년 7월 추가된 기존 기능 예시입니다. 이후 PR #161에서 검수 UI·필터 적용 및 CSV 준비/다운로드 흐름이 개선되었으므로, 초기 화면의 입력 위젯 표기와 조작 순서는 최신 화면과 다를 수 있습니다. 실제 파일 크기 검증 및 실행 조건은 아래 사용법과 코드 계약을 따릅니다.
 
 ### CSV 템플릿 및 파일 업로드
 
@@ -758,11 +798,13 @@ catalogguard-lite/
     session.py
   services/
     inspection_job_service.py
+    etl_job_service.py
     job_files.py
     redis_job_store.py
   workers/
     celery_app.py
     inspection_tasks.py
+    etl_tasks.py
   etl/
     cli.py
     models.py
@@ -795,6 +837,7 @@ catalogguard-lite/
       20260826_0018_add_etl_profile_definition_snapshot.py
       20260908_0019_add_inspection_source_row_number.py
       20260915_0020_add_inspection_related_source_rows.py
+      20261119_0021_add_etl_jobs.py
   data/
     dev/
       category_mismatch_test.csv
@@ -814,6 +857,7 @@ catalogguard-lite/
     sql_performance_analysis.md
   tests/
     test_api_etl_loads.py
+    test_api_etl_jobs.py
     test_api_health.py
     test_api_logging.py
     test_api_inspections.py
@@ -904,6 +948,7 @@ catalogguard-lite/
 | `services/redis_job_store.py` | Redis에 비동기 검수 작업 상태, optional actor scalar와 TTL 저장. actor 필드가 없는 legacy payload도 `None`으로 복원 |
 | `services/inspection_job_service.py`, `services/job_files.py` | actor scalar를 포함한 작업 제출, 서버 생성 job 파일 저장·검증·정리 |
 | `workers/celery_app.py`, `workers/inspection_tasks.py` | Celery Worker 실행과 Redis actor scalar를 사용한 비동기 CSV 검수·결과 저장 |
+| `services/etl_job_service.py`, `workers/etl_tasks.py` | 비동기 CSV ETL 접수·공유 입력 파일·job ID 발행, 작업 행 잠금·재시도·기존 ETL service 재사용 및 성공 상태와 배치의 원자적 기록 |
 | `etl/profile_loader.py`, `etl/transformer.py`, `etl/pipeline.py` | JSON 프로필 검증, 공급사 행 변환, reject 분리와 원자적 출력 저장. `profile_loader.py`는 웹 ETL이 사용하는 `profile_id` allowlist(`get_profile_path()`)도 함께 제공 |
 | `etl/cli.py` | 공급사 CSV ETL CLI 진입점 |
 | `etl/db_loader.py` | 표준 CSV·summary JSON 검증, 중복 배치 조회와 staging 트랜잭션 적재. CLI(`load_cli.py`)와 웹 ETL(`web_service.py`)이 함께 재사용 |
@@ -912,7 +957,7 @@ catalogguard-lite/
 | `scripts/run_etl_browser_e2e.py` | 테스트 DB migration, ETL CLI·Loader, FastAPI·Streamlit readiness, Playwright 실행과 cleanup을 담당하는 E2E runner |
 | `scripts/create_user.py` | 로그인 계정을 생성하는 bootstrap CLI(회원가입 API 없음). `--username`, `--role`, 비밀번호는 인자·환경변수·interactive prompt 중 하나로 지정 |
 | `tests/e2e/test_etl_browser_e2e.py` | 실제 Chromium의 ETL 탭·promotion 승인·반영·reject 마스킹·raw 미노출과 PostgreSQL 최종 상태 검증 |
-| `tests/fixtures/e2e/etl_browser_vendor.csv` | 정상 2행·복수 오류 reject 1행과 합성 민감정보를 담은 브라우저 E2E fixture |
+| `tests/fixtures/e2e/etl_browser_vendor.csv` | 정상 2행·변환 거부 2행의 합성 공급사 CSV 브라우저 E2E fixture |
 | `config/etl/sample_fashion_vendor/` | 샘플 공급사 매핑 프로필의 버전별 보존 archive(`v1.json`, `v2.json`). 현재 active 버전은 `v2.json` |
 | `config/etl/sample_marketplace_vendor/` | 별도 상품 그룹 ID와 SKU를 사용하는 두 번째 합성 공급사 프로필의 버전별 archive. 현재 active 버전은 `v2.json` |
 | `compose.local.yaml` | PostgreSQL·Redis·FastAPI·Celery Worker 로컬 실행 구성 |
@@ -927,6 +972,7 @@ catalogguard-lite/
 | `alembic/versions/20260822_0014_create_etl_profile_activations.py` | 프로필당 runtime activation 상태 한 행을 저장하는 `etl_profile_activations` 테이블 생성 마이그레이션. 빈 표로 시작하므로 적용해도 기존 동작이 바뀌지 않습니다 |
 | `alembic/versions/20260823_0015_create_etl_profile_activation_events.py` | 성공한 activation 운영 명령을 쌓는 append-only `etl_profile_activation_events` 테이블과 조회 index 생성 마이그레이션. **빈 표로 시작하며 기존 current-state row로 과거 이력을 backfill하지 않습니다** |
 | `alembic/versions/20260825_0016_add_etl_profile_definition_sha256.py`·`20260826_0017_add_etl_application_commit_sha.py`·`20260826_0018_add_etl_profile_definition_snapshot.py`·`20260908_0019_add_inspection_source_row_number.py`·`20260915_0020_add_inspection_related_source_rows.py` | ETL profile lineage와 `inspection_results.source_row_number`, `related_source_rows`를 추가하는 순차 마이그레이션. |
+| `alembic/versions/20261119_0021_add_etl_jobs.py` | PostgreSQL `etl_jobs`의 작업 상태·적재 배치 연결 및 상태/결과 CHECK 제약 추가 |
 | `.github/workflows/test.yml` | 일반 테스트와 분리된 `browser-e2e`·`kubernetes-smoke` job을 포함해 PostgreSQL·Chromium 실제 브라우저 흐름과 kind 실제 Kubernetes 배포까지 실행하는 GitHub Actions workflow |
 | `k8s/dev-postgres.yaml`, `k8s/migration-job.yaml`, `k8s/catalogguard-api.yaml` | kind CI 전용 PostgreSQL, Alembic Migration Job, FastAPI Deployment/Service manifest |
 | `.env.example` | 로컬 PostgreSQL 연결 환경변수 예시 |
@@ -1365,7 +1411,7 @@ python -m alembic upgrade head
 python -m alembic history
 ```
 
-현재 Alembic head는 `20261119_0021`입니다.
+2026-12-18 코드·검증 기준 Alembic head는 `20261119_0021`입니다.
 
 `20260703_0001_create_inspection_tables.py`는 다음 테이블을 만듭니다.
 
@@ -1971,6 +2017,8 @@ Streamlit 서버가 FastAPI에 요청을 보내므로 IP bucket은 브라우저 
 | `DELETE /api/v1/etl-profiles/{id}/activation` | 필요 | operator |
 | `GET /api/v1/etl-profiles/{id}/activation/history` | 필요 | viewer 이상 |
 | `POST /api/v1/etl-loads`, `POST /api/v1/etl-loads/s3` | 필요 | operator |
+| `POST /api/v1/etl-jobs` | 필요 | operator |
+| `GET /api/v1/etl-jobs/{job_id}` | 필요 | viewer 이상 |
 | `POST /api/v1/etl-loads/{id}/promotion-preview` | 필요 | viewer 이상 |
 | `POST /api/v1/etl-loads/{id}/promotions` | 필요 | operator |
 | `GET /api/v1/catalog-promotions`, `GET /api/v1/catalog-promotions/{id}`, `GET /api/v1/catalog-promotions/{id}/audits` | 필요 | viewer 이상 |
@@ -2363,6 +2411,10 @@ reset 뒤 응답은 `runtime_override_exists: false`, `runtime_active_version: n
 동일한 `input_file_sha256`·`profile_name`·`profile_version` 조합으로 다시 요청하면 새 배치를 만들지 않고 기존 배치를 `created: false`로 반환합니다. 내부적으로는 CLI의 `etl.cli`·`etl.load_cli`가 호출하는 `run_pipeline()`·`load_standard_csv()`를 그대로 실행합니다.
 
 XLSX 허용은 이 multipart endpoint에만 명시적으로 적용됩니다. CLI·S3·HTTP feed·Airflow는 CSV-only이며 `.xls`, `.xlsm`, `.xlsb`, ODS, multi-sheet 선택, XLSX 출력은 지원하지 않습니다.
+
+### 비동기 CSV ETL API
+
+`POST /api/v1/etl-jobs`는 CSV 파일 및 `profile_id`를 multipart로 받아 접수 계약 `202 Accepted`(작업 UUID·Location·status_url)를 반환합니다. `GET /api/v1/etl-jobs/{job_id}`는 작업 상태·성공 배치 ID·created 등을 조회합니다. 상세 실행 방법과 공유 볼륨·오류 처리 및 제한은 [웹 CSV ETL 비동기 실행](#웹-csv-etl-비동기-실행) 절을 참고하세요.
 
 ### `POST /api/v1/etl-loads/s3`
 
@@ -3139,7 +3191,7 @@ Authentication은 "누가 실행할 수 있는지"를 통제하는 기능입니�
 - 검수 이력에는 application 삭제 API·soft delete·자동 TTL이 없으며, 보관 기간은 아직 확정하지 않았습니다. 삭제가 필요해지면 [Inspection History Retention Policy](docs/inspection_history_retention_policy.md)의 audit·RBAC·영향 분석 조건을 먼저 충족해야 합니다.
 - 전체 요약 CSV는 목록 API를 반복 조회하므로 다운로드 중 DB 내용이 바뀌는 상황의 완전한 스냅샷 보장은 별도 트랜잭션/내보내기 API가 필요합니다.
 - 실제 외부 공급사 운영 데이터와 연동하지 않았습니다.
-- 웹 ETL은 업로드부터 staging 적재까지 하나의 동기 HTTP 요청으로 처리하며, 비동기(Celery) 처리는 아직 없습니다.
+- 동기 웹 ETL은 업로드부터 staging 적재까지 하나의 HTTP 요청으로 처리합니다. 비동기 웹 ETL은 CSV에 한해 별도 작업으로 접수·조회할 수 있으며, Streamlit에서 명시적으로 기능을 활성화해야 합니다. 비동기 XLSX·작업 취소·작업 이력 자동 만료 및 비정상 종료 후 남은 입력 파일의 자동 수거는 지원하지 않습니다.
 - 웹 ETL은 한 번에 CSV 또는 XLSX 파일 1개만 업로드할 수 있으며, 여러 파일 동시 업로드는 지원하지 않습니다.
 - XLSX는 Web multipart 업로드에서만 지원합니다. 단일 visible worksheet만 허용하고 formula·macro·external workbook link·merged cell을 제한하며 resource limit을 적용합니다. CLI·S3·HTTP feed·Airflow는 계속 CSV-only입니다. 상세 계약은 [ETL MVP 문서](docs/etl_mvp.md#csvxlsx-upload-보안)를 참고하세요.
 - 웹 ETL의 ETL 프로필은 서버 allowlist로 고정되어 있으며, 사용자가 새 프로필을 업로드하거나 만드는 기능은 없습니다. 프로필 상세는 조회만 가능합니다. 프로필은 `config/etl/<profile_name>/v<번호>.json` 버전별 archive로 보존하고, 신규 실행에 쓸 버전은 registry의 명시적 배포 기본값 또는 runtime override로만 정합니다(가장 큰 번호를 자동 선택하지 않습니다). `profile_id`는 기존 그대로이며 두 프로필의 배포 기본 버전은 모두 `"2"`입니다. 과거 `v1.json` 정의도 archive에 남아 있으며, 실행 시점에 개별 요청이 버전을 고르는 기능은 없습니다. 보존된 버전 중 무엇을 신규 실행에 쓸지는 activation API·운영 관리 화면에서 프로필 단위로만 정합니다.
@@ -3205,7 +3257,6 @@ Authentication은 "누가 실행할 수 있는지"를 통제하는 기능입니�
 - 운영 요구가 확인되면 카테고리·가격 이상치 정책의 동적 설정 및 관리 화면 검토(정책 버전과 실행 시 설정 snapshot 포함). 카테고리 허용값·alias·keyword·필수 속성과 가격 이상치 기준은 이미 Python `config/settings.py`에서 관리합니다.
 - 브랜드 표준화
 - `gender` 선택 컬럼과 표준화
-- 웹 ETL 처리 시간이 길어질 경우의 비동기(Celery) 실행
 - 웹 ETL 다중 파일 업로드 및 XLSX 이외 추가 입력 형식 지원
 - Airflow pre-check 뒤 deactivate되는 race에서 HTTP fetch 0회까지 보장하는 lock 구조
 - 사용자 정의 ETL 프로필 등록·관리(Profile CRUD)
@@ -3244,6 +3295,8 @@ python -m pytest -m performance tests/performance/test_inspection_query_performa
 ## 웹 CSV ETL 비동기 실행
 
 로컬 Compose의 PostgreSQL·Redis·API·Celery Worker가 필요합니다. API와 Worker에 동일한 `INSPECTION_JOB_DIR` 공유 볼륨을 연결하고, DB에 Alembic `20261119_0021`을 적용합니다. 웹 업로드는 다음과 같이 호출합니다. PowerShell의 `$Headers`에는 로컬 로그인에서 받은 Bearer 인증 헤더를 사용합니다.
+
+시연용 DB와 파일 볼륨을 별도로 사용하고, API·Worker 이미지의 기본 태그 공유 여부를 확인하세요. Compose 프로젝트 이름만 바꿔도 기본 image tag가 공유될 수 있습니다. [선택적 비동기 ETL 시연 런북](docs/demo_runbook.md#e-optional-비동기-웹-csv-etl)의 격리·종료 주의사항을 함께 적용합니다.
 
 ```powershell
 $BaseUrl = "http://127.0.0.1:8001"
