@@ -4,7 +4,7 @@
 
 기존 기록은 2026-10-10 당시 `main`의 `3ea24147fcaf5ab636cc56dc19fc645593fd8bdd`를 기준으로 정리한 로컬 검증이다. Python 3.11.9와 독립 PostgreSQL 18.4에서 합성 공급사 데이터로 실행했다. 당시 `INSPECTION_VERSION`은 `17`, Alembic 단일 head는 `20260915_0020`이다. [2026-10-12 main 검증](#2026-10-12-main-검증)은 말미에 별도 기록하며 아래 10월 10일 수치를 대체하지 않는다.
 
-정식 릴리스는 [v0.3.0](https://github.com/psy0635-ctrl/catalogguard-lite/releases/tag/v0.3.0)이며, 현재 main의 미출시 변경과 구분한다. 이 문서는 릴리스·Tag 발행이나 프로젝트 버전 변경을 의미하지 않는다. 기존 릴리스 기능과 main의 차이는 [README](../README.md#1-현재-상태와-최근-검증)와 [포트폴리오](portfolio_project.md)에 유지한다.
+정식 릴리스는 [v0.3.0](https://github.com/psy0635-ctrl/catalogguard-lite/releases/tag/v0.3.0)이며, 현재 main의 미출시 변경과 구분한다. 이 문서는 릴리스·Tag 발행이나 프로젝트 버전 변경을 의미하지 않는다. 기존 릴리스 기능과 main의 차이는 [기준 SHA의 기존 검증 이력](https://github.com/psy0635-ctrl/catalogguard-lite/blob/049f976b43c6eae6b5d3d84936acdf83760fc440/README.md#1-현재-상태와-최근-검증)와 [포트폴리오](portfolio_project.md)에 유지한다.
 
 10월 10일 수치는 서로 다른 실행의 결과다. **67 passed, API 시나리오 35건, Chromium 8 passed, Runner 4 passed를 하나의 pytest 결과로 합산하지 않는다.** 이번 문서 최신화에서는 테스트·데모·DB 작업을 다시 실행하지 않고 기존 실행 보고서와 JSON·JUnit 결과를 대조했다. 원본 로컬 로그·보고서·스크린샷은 공개 저장소에 업로드된 자료가 아니며, 이 문서는 공개 가능한 결과와 재현 대상 파일만 요약한다.
 
@@ -182,3 +182,17 @@ Python 3.11.9의 `.venv-e2e`와 새 전용 PostgreSQL 18.6 컨테이너를 사�
 | airflow-smoke | success |
 
 `test` job의 전체 pytest 단계는 **3485 passed, 2 skipped, 18 deselected, 6 warnings**였고, 별도 async inspection E2E는 **1 passed**였다. 제외된 항목은 통과로 계산하지 않으며, 별도 Chromium·인프라 job 결과를 pytest 수치에 합산하지 않는다. 로컬 전체 프로젝트 테스트는 다시 실행하지 않았다. 6개 warning은 `HTTP_422_UNPROCESSABLE_ENTITY` 관련 Starlette deprecation이며 별도 유지보수 후보로 남긴다.
+
+## 2026-12-31 기준 main 격리 시연
+
+기준 커밋 `049f976b43c6eae6b5d3d84936acdf83760fc440`. 합성 데이터로 실행한 별도 로컬 시연이다. 기존 CI·pytest·10월 기록은 각 환경과 기준을 유지한다.
+
+| 확인 항목 | 직접 확인한 결과 |
+| --- | --- |
+| CSV 상품 검수 | 실제 FastAPI·PostgreSQL에 연결된 Streamlit에서 합성 상품 10개를 검수했다. 오류 23건·주의 21건이었다. Chromium 1440px와 390px에서 오류 필터를 적용한 표와 다운로드 CSV가 각각 23행이었다. |
+| 비동기 CSV ETL | 전용 Redis broker와 Celery Worker로 합성 CSV 4행을 처리했다. 정상 적재 2행·Reject 2행이었다. PostgreSQL에서 최초 작업의 배치 생성과 두 번째 작업의 동일 배치 재사용을 확인했다. 두 작업이 모두 성공했고 배치는 1개였다. |
+| 화면 범위 | 두 폭에서 페이지 전체 가로 넘침이 없었다. 모바일 표의 오른쪽 열은 표 내부 가로 스크롤로 확인한다. |
+
+[검수 요약](images/portfolio/catalogguard-inspection-summary.png) · [필터와 다운로드를 포함한 전체 검수 화면](images/portfolio/catalogguard-inspection-full.png) · [재현 절차](demo_runbook.md#2-시연-전-준비)
+
+운영 배포, 운영 데이터, 대용량 처리량과 장애 복구는 확인하지 않았다.

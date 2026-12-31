@@ -33,39 +33,70 @@ C와 D는 선택 구간이다. Quick Demo 3분을 늘리지 않으며, 핵심 �
 
 ## 2. 시연 전 준비
 
-### 안전한 local 환경
+### 로컬 환경과 Compose 프로젝트
 
-1. local demo DB만 사용한다. `docker compose down`은 container와 network만 종료하며 named volume의 데이터는 남는다. 이 경로를 “매번 초기화되는 DB”라고 부르지 않는다.
-2. `.env.local`과 `.env`는 Git에 추가하지 않고, secret·database URL은 출력·스크린샷·문서에 남기지 않는다.
-3. `.env.local`의 `POSTGRES_PASSWORD`와 `CATALOGGUARD_JWT_SECRET`에 있는 `CHANGE_ME`를 각각 직접 설정한 로컬 전용 값으로 바꾼다. `CHANGE_ME`는 JWT secret으로 사용할 수 없다. 기존 `.env.local`이 있다면 복사로 덮어쓰지 않고 필요한 항목만 추가한다.
+선택한 체크아웃의 루트에서 새 PowerShell을 연다. 이전 세션의 DB·인증 환경변수를 가져오지 않는다. `docker compose ls`, `docker ps -a`, `docker volume ls`, `docker image ls`와 `Get-NetTCPConnection -State Listen`으로 기존 프로젝트·볼륨·태그·포트를 확인한다. 사용한 적 없는 프로젝트명, 로컬 전용 DB와 빈 루프백 포트를 정한다. 같은 프로젝트명을 재사용하면 기존 시연 볼륨도 재사용한다.
+
+기존 `.env.local`이 다른 용도라면 `.env.cg-demo` 같은 별도 파일을 지정한다. 아래 복사는 목적지가 없을 때만 실행하며 기존 파일을 보존한다.
 
 ```powershell
-cd C:\study\catalogguard-lite
-.\.venv\Scripts\Activate.ps1
-Copy-Item .env.local.example .env.local
-notepad .env.local
-docker compose --env-file .env.local -f compose.local.yaml up --build -d
+if (-not (Test-Path -LiteralPath .env.local.example)) { throw '저장소 루트에서 실행하세요.' }
+. .\.venv\Scripts\Activate.ps1
+$demoEnv = '.env.local'
+if (-not (Test-Path -LiteralPath $demoEnv)) {
+    [System.IO.File]::Copy((Join-Path $PWD '.env.local.example'), (Join-Path $PWD $demoEnv), $false)
+}
 ```
 
-Compose API가 migration을 적용하고 `.env.local`의 JWT secret으로 로그인·토큰 검증을 수행한다. 계정은 API 컨테이너의 기존 CLI로 준비하고 비밀번호를 대화형 prompt에 입력한다. health·ready뿐 아니라 로그인과 `/api/v1/auth/me`도 [README의 로컬 Compose 인증 확인 절](../README.md#계정-준비와-로그인-확인)대로 확인한다. 기본 API 포트는 `8001`이며 `.env.local`에서 바꾸면 아래 주소도 맞춘다.
+선택한 환경 파일에 시연 전용 `POSTGRES_PASSWORD`와 `CATALOGGUARD_JWT_SECRET`을 준비한다. `CHANGE_ME`는 JWT secret으로 사용할 수 없다. 기존 설정을 바꿔야 하면 별도 파일을 쓴다. 비밀값과 연결 문자열은 출력·캡처·Git에 남기지 않는다.
 
 ```powershell
-docker compose --env-file .env.local -f compose.local.yaml exec api python -m alembic current
-docker compose --env-file .env.local -f compose.local.yaml exec api python -m alembic heads
-docker compose --env-file .env.local -f compose.local.yaml exec api `
-  python scripts/create_user.py --username demo_operator --role operator
+$demoProject = 'cg-local-demo'
+$demoDbPort = 15433
+$demoApiPort = 18001
+$env:POSTGRES_HOST_PORT = "127.0.0.1:$demoDbPort"
+$env:API_HOST_PORT = "127.0.0.1:$demoApiPort"
+$demoOverride = "./outputs/demo/$demoProject.compose.yaml"
+New-Item -ItemType Directory -Force ./outputs/demo | Out-Null
+if (Test-Path -LiteralPath $demoOverride) { throw '기존 override가 있습니다. 시연 프로젝트명을 확인하세요.' }
+@(
+    'services:'
+    '  api:'
+    "    image: $($demoProject)-api:local"
+    '  worker:'
+    "    image: $($demoProject)-worker:local"
+) | Out-File -Encoding utf8 -LiteralPath $demoOverride -NoClobber
+$demoCompose = @('compose', '-p', $demoProject, '--env-file', $demoEnv,
+    '-f', 'compose.local.yaml', '-f', $demoOverride)
+docker @demoCompose config --images
 ```
 
-별도 PowerShell에서 Streamlit을 시작한다.
+API·Worker 이미지가 시연 전용 태그를 사용하고 기존 이미지와 겹치지 않는지 확인한다. 기본 Compose 태그는 다른 로컬 프로젝트와 공유될 수 있다. 포트를 바꿨으면 로컬 DB 연결과 Streamlit API 주소를 맞춘다.
 
 ```powershell
-cd C:\study\catalogguard-lite
-.\.venv\Scripts\Activate.ps1
-$env:CATALOGGUARD_API_BASE_URL = "http://127.0.0.1:8001"
+docker @demoCompose up --build -d --wait --wait-timeout 120
+```
+
+### 계정 준비와 로그인 확인
+
+`exec`·`ps`·`down`은 시작에 쓴 PowerShell의 같은 `$demoCompose`로 실행한다. API가 전용 DB에 마이그레이션을 적용한다. `current`와 `heads`를 비교하고 `/ready` 응답의 `database: ok`를 확인한다. 새 시연 DB에서만 operator를 생성하고 비밀번호는 대화형 프롬프트에 입력한다.
+
+```powershell
+docker @demoCompose exec api python -m alembic current
+docker @demoCompose exec api python -m alembic heads
+Invoke-RestMethod "http://127.0.0.1:$demoApiPort/ready"
+docker @demoCompose exec api python scripts/create_user.py --username demo_operator --role operator
+```
+
+별도 PowerShell을 같은 저장소 루트에서 열고 시연 API 포트를 설정한다. Streamlit 포트가 사용 중이면 빈 루프백 포트를 선택한다.
+
+```powershell
+. .\.venv\Scripts\Activate.ps1
+$env:CATALOGGUARD_API_BASE_URL = "http://127.0.0.1:18001"
 python -m streamlit run app.py --server.address 127.0.0.1 --server.port 8501
 ```
 
-`http://127.0.0.1:8001/ready`에서 `database: ok`를 먼저 확인한 뒤 `http://127.0.0.1:8501`을 연다. `create_user.py`는 비밀번호를 대화형으로 입력받을 수 있으므로 shell history에 비밀번호를 넣지 않는다.
+`http://127.0.0.1:8501`에서 로컬 operator로 로그인한다. `/api/v1/auth/me`를 포함한 인증 확인은 [기준 SHA의 기존 안내](https://github.com/psy0635-ctrl/catalogguard-lite/blob/049f976b43c6eae6b5d3d84936acdf83760fc440/README.md#계정-준비와-로그인-확인)를 참고하고 주소는 시연 포트에 맞춘다.
 
 ### 사용할 기존 데이터
 
@@ -83,28 +114,57 @@ python -m streamlit run app.py --server.address 127.0.0.1 --server.port 8501
 
 ### ETL batch 준비 (타이머 시작 전)
 
-아래 host-side `etl.load_cli`에는 Compose DB의 호스트 포트(기본 `5433`)로 연결하는 로컬 `DATABASE_URL`을 현재 PowerShell에 별도로 설정한다. Compose의 `--env-file`은 호스트 Python 환경변수를 자동으로 설정하지 않는다. 연결 문자열은 출력하지 않는다.
+아래 host-side `etl.load_cli`를 실행하기 전에, **같은 PowerShell 세션**의 `DATABASE_URL`이 방금 시작한 시연 DB를 가리키는지 확인한다. `--env-file`은 호스트 Python의 `DATABASE_URL`을 설정하지 않는다. 연결 문자열은 화면·로그·명령 인수에 출력하지 않는다.
 
-아래 명령은 Full Demo에서 보여 줄 두 batch를 미리 만든다. **순서대로** 실행한다. 나중에 적재한 clean batch가 `ETL 품질 관찰`의 “최신 배치”가 되기 때문이다. `output\demo` 생성물은 local artefact이며 Git에 추가하지 않는다.
+`$demoDbPort`는 시작에 지정한 시연 포트다. 선택한 `$demoEnv`의 `POSTGRES_DB` 이름을 아래 프롬프트에 입력한다. 검사는 문자열만 파싱하며 DB에 접속하지 않는다. 검사가 실패하면 배치 생성·적재를 시작하지 않는다.
 
 ```powershell
-New-Item -ItemType Directory -Force .\output\demo | Out-Null
+$demoDbName = Read-Host '선택한 시연 환경 파일의 POSTGRES_DB 이름'
+@'
+import os
+import sys
+from sqlalchemy.engine import make_url
+
+try:
+    target = make_url(os.environ["DATABASE_URL"])
+    allowed = (
+        target.drivername == "postgresql+psycopg"
+        and target.host == "127.0.0.1"
+        and target.port == int(sys.argv[1])
+        and bool(sys.argv[2])
+        and target.database == sys.argv[2]
+        and not target.query
+    )
+except Exception:
+    allowed = False
+if not allowed:
+    sys.exit("DATABASE_URL이 지정한 시연 DB 연결 조건과 일치하지 않습니다.")
+print("루프백 시연 DB 대상 확인 완료")
+'@ | python - $demoDbPort $demoDbName
+if ($LASTEXITCODE -ne 0) { throw '시연 DB 대상 확인 실패' }
+```
+
+아래 명령은 Full Demo에서 보여 줄 두 batch를 미리 만든다. **순서대로** 실행한다. 나중에 적재한 clean batch가 `ETL 품질 관찰`의 “최신 배치”가 되기 때문이다. `outputs/demo` 생성물은 local artefact이며 Git에 추가하지 않는다.
+
+```powershell
+$demoBatchDir = "./outputs/demo/$demoProject-batches"
+New-Item -ItemType Directory -Path $demoBatchDir -ErrorAction Stop | Out-Null
 
 python -m etl.cli `
   --input .\tests\fixtures\e2e\etl_browser_vendor.csv `
   --profile .\config\etl\sample_marketplace_vendor\v2.json `
-  --output .\output\demo\catalogguard_ready.csv `
-  --rejects .\output\demo\rejected_rows.csv `
-  --summary .\output\demo\etl_summary.json
-python -m etl.load_cli --input .\output\demo\catalogguard_ready.csv --rejects .\output\demo\rejected_rows.csv --summary .\output\demo\etl_summary.json
+  --output "$demoBatchDir/catalogguard_ready.csv" `
+  --rejects "$demoBatchDir/rejected_rows.csv" `
+  --summary "$demoBatchDir/etl_summary.json"
+python -m etl.load_cli --input "$demoBatchDir/catalogguard_ready.csv" --rejects "$demoBatchDir/rejected_rows.csv" --summary "$demoBatchDir/etl_summary.json"
 
 python -m etl.cli `
   --input .\tests\fixtures\e2e\etl_browser_promotion_vendor.csv `
   --profile .\config\etl\sample_marketplace_vendor\v2.json `
-  --output .\output\demo\catalogguard_promotion_ready.csv `
-  --rejects .\output\demo\promotion_rejected_rows.csv `
-  --summary .\output\demo\promotion_etl_summary.json
-python -m etl.load_cli --input .\output\demo\catalogguard_promotion_ready.csv --rejects .\output\demo\promotion_rejected_rows.csv --summary .\output\demo\promotion_etl_summary.json
+  --output "$demoBatchDir/catalogguard_promotion_ready.csv" `
+  --rejects "$demoBatchDir/promotion_rejected_rows.csv" `
+  --summary "$demoBatchDir/promotion_etl_summary.json"
+python -m etl.load_cli --input "$demoBatchDir/catalogguard_promotion_ready.csv" --rejects "$demoBatchDir/promotion_rejected_rows.csv" --summary "$demoBatchDir/promotion_etl_summary.json"
 ```
 
 첫 fixture의 예상 요약은 `4 / 2 / 2`(전체/정상/reject)이고, clean fixture는 `2 / 2 / 0`이다. 같은 input·profile name·version을 다시 적재하면 SHA-256 identity 때문에 `신규 적재: no`가 정상이다.
@@ -326,12 +386,13 @@ viewer 계정으로 로그인해 같은 화면을 열면 상태와 운영 이력
 
 Airflow는 configured HTTP feed를 기존 ETL/staging 경로로 orchestration하는 선택 기능이다. `catalogguard_http_feed_to_staging`은 `schedule=None`인 manual DAG이며, application DB와 Airflow metadata DB는 분리된다. promotion을 자동화하지 않는다.
 
-Airflow용 `.env`가 이미 안전하게 구성된 경우에만 실행한다.
+Airflow용 로컬 `.env`와 격리 대상이 준비된 경우에만 실행한다. 고정 이미지 태그 `catalogguard-airflow:3.3.0-foundation`, UI 포트 또는 연결 대상 DB가 기존 리소스와 겹치면 전용 override를 마련한 뒤 실행한다.
 
 ```powershell
-docker compose --env-file .env -f airflow/compose.yaml up --build -d
-docker compose --env-file .env -f airflow/compose.yaml exec airflow-scheduler airflow dags list-import-errors
-docker compose --env-file .env -f airflow/compose.yaml exec airflow-scheduler airflow dags trigger catalogguard_http_feed_to_staging --conf '{"profile_id":"sample_fashion_vendor_v1"}'
+$airflowCompose = @('compose', '-p', 'cg-local-airflow-demo', '--env-file', '.env', '-f', 'airflow/compose.yaml')
+docker @airflowCompose up --build -d
+docker @airflowCompose exec airflow-scheduler airflow dags list-import-errors
+docker @airflowCompose exec airflow-scheduler airflow dags trigger catalogguard_http_feed_to_staging --conf '{"profile_id":"sample_fashion_vendor_v1"}'
 ```
 
 - **화면에서 확인:** Airflow UI/API `http://localhost:8088`에서 DAG와 단일 task `ingest_configured_http_feed_to_staging`를 확인한다.
@@ -364,25 +425,11 @@ Airflow HTTP feed 경로는 실행 전에 effective activation을 확인한다. 
 
 ## E. Optional 비동기 웹 CSV ETL
 
-3분 Quick Demo와 별도로 진행한다. [2절 시연 전 준비](#2-시연-전-준비)에서 가상환경과 로컬 전용 `.env.local`을 준비한다. 저장소 루트의 전용 PowerShell에서 아직 사용하지 않은 Compose 프로젝트 이름과 비어 있는 루프백 포트를 지정한다. 아래 예시 포트가 사용 중이면 다른 빈 포트로 바꾸고 Streamlit의 API 주소도 맞춘다.
+3분 Quick Demo와 별도로 진행한다. [2절](#2-시연-전-준비)의 프로젝트·환경 파일·루프백 포트를 사용한다. 새 DB가 필요하면 2절부터 새 프로젝트 이름·포트를 선택하고 하나의 `$demoCompose`로 시작과 종료를 수행한다.
 
-```powershell
-$demoProject = 'cg-async-etl-demo'
-$env:POSTGRES_HOST_PORT = '127.0.0.1:15433'
-$env:API_HOST_PORT = '127.0.0.1:18001'
-$demoCompose = @('compose', '-p', $demoProject, '--env-file', '.env.local', '-f', 'compose.local.yaml')
-docker @demoCompose up --build -d --wait --wait-timeout 120
-```
+API와 Celery Worker는 같은 `INSPECTION_JOB_DIR` 볼륨을 사용한다. 같은 프로젝트명을 다시 쓰면 기존 시연 DB와 계정이 남는다. Alembic, 준비 상태 및 operator 설정은 [계정 준비 절](#계정-준비와-로그인-확인)을 따른다.
 
-Compose 프로젝트 이름은 컨테이너·네트워크·볼륨을 구분한다. `--build`는 다른 로컬 프로젝트와 공유하는 기본 API·Worker 이미지 태그도 갱신한다.
-
-2절의 Alembic 및 readiness 확인을 같은 프로젝트와 API 포트로 수행한다. API와 Celery Worker는 같은 `INSPECTION_JOB_DIR` 볼륨을 사용한다. 처음 쓰는 프로젝트의 빈 DB에는 아래처럼 operator를 생성하고 비밀번호는 프롬프트에 입력한다. 같은 프로젝트 이름으로 다시 시작하면 기존 DB와 계정을 재사용한다.
-
-```powershell
-docker @demoCompose exec api python scripts/create_user.py --username demo_operator --role operator
-```
-
-별도 시연용 PowerShell에서 저장소 루트로 이동하고 2절대로 가상환경을 활성화한 뒤 Streamlit을 시작한다.
+별도 시연용 PowerShell에서 같은 루트의 가상환경을 활성화한다. 아래 API 포트를 실제 시작에 사용한 값으로 맞추고, Streamlit 포트가 사용 중이면 빈 루프백 포트를 선택한다.
 
 ```powershell
 $env:CATALOGGUARD_API_BASE_URL = 'http://127.0.0.1:18001'
@@ -430,8 +477,9 @@ python -m streamlit run app.py --server.address 127.0.0.1 --server.port 18501
 서비스 종료는 데이터 초기화가 아니다.
 
 ```powershell
-docker compose --env-file .env.local -f compose.local.yaml down
-docker compose --env-file .env -f airflow/compose.yaml down
+docker @demoCompose down
+# 선택 Airflow를 시작한 PowerShell에서만 실행한다.
+# docker @airflowCompose down
 ```
 
 자동 reset, volume 삭제, `DROP DATABASE` 명령은 제공하지 않는다. 깨끗한 재시연은 별도 local demo DB를 준비해 진행한다.
