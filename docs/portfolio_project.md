@@ -6,7 +6,7 @@
 
 CatalogGuard Lite는 Python·FastAPI 백엔드와 PostgreSQL 저장 계층을 중심으로 상품 CSV의 데이터 품질을 검수하고, 적재된 결과를 운영 카탈로그와 비교하며, 공급사별 ETL 품질 변화와 주요 오류 원인을 관찰한 뒤 검증된 변경만 승인 기반으로 운영 상품에 반영하는 데이터 품질 서비스입니다. 공급사 입력의 Profile 기반 표준화·적재는 CLI·Streamlit 웹 업로드·configured HTTP feed Airflow manual DAG가 같은 ETL Pipeline·loader를 공유합니다. Web multipart 업로드는 CSV와 XLSX를 지원하고 CLI·S3·HTTP feed·Airflow는 CSV-only이며, Streamlit은 저장된 batch를 선택해 preview·승인·promotion을 요청하고 FastAPI와 PostgreSQL이 반영·audit·conflict-safe rollback을 처리합니다.
 
-- [공개 앱 URL](https://catalogguard-lite-p6jtwmdhwqcapphpghfzduo.streamlit.app/)(현재 배포 SHA·main 반영 여부 미확인)
+- 시연 절차: [로컬 시연 런북](demo_runbook.md). 이전 공개 주소와 관측 결과는 [과거 배포 기록](#과거-배포-기록)에 정리했습니다.
 - 개발 언어: Python
 - 화면 프레임워크: Streamlit
 - 데이터 처리: pandas
@@ -15,7 +15,12 @@ CatalogGuard Lite는 Python·FastAPI 백엔드와 PostgreSQL 저장 계층을 �
 
 상품 동기화 차이는 상태별 전체 CSV와 JSON 무결성 보고서를 제공하며, 다운로드한 파일 쌍은 오프라인 CLI로 검증할 수 있습니다. 기존 API를 재사용한 [CSV 내보내기 설계](#628-상품-동기화-차이-전체-csv-다운로드-mvp-pr-144)와 [PR #149의 파일 대응·실패 입력 검증](#630-오프라인-무결성-검증기-pr-149)을 구분해 기록했습니다.
 
-**2026-11-04 운영 상태:** Railway Trial 만료로 FastAPI·Postgres가 Offline이며 활성 배포가 없습니다. 볼륨 삭제 예정 경고와 `No Backups`를 확인했지만 실제 데이터 무결성·외부 백업·운영 DB Revision은 미확인입니다. Streamlit의 저장소·main 연결은 확인했으나 배포 SHA와 정상 실행은 미확인입니다. 과거 시연·CI 성공은 현재 운영 가용성을 입증하지 않으며, v0.4.0 Release 발행·운영 재배포는 보류합니다. [상세 진단과 데이터 보존 우선순위](release_readiness_post149_20261102.md#운영-배포-상태-2026-11-04-진단)를 참고하세요.
+### 과거 배포 기록
+
+- **Streamlit Community Cloud의 이전 공개 주소** — `https://catalogguard-lite-p6jtwmdhwqcapphpghfzduo.streamlit.app/`. 과거 안내에 사용된 주소입니다. 현재 접속 가능 여부와 실제 배포 SHA는 미확인입니다.
+- **2026-11-04 Railway 진단** — 당시 Trial 만료 상태에서 FastAPI·Postgres가 Offline이었고 활성 배포가 없었습니다. 볼륨 삭제 예정 경고와 백업 없음이 표시됐으며, 당시 실제 데이터 무결성·외부 백업·운영 DB revision은 확인하지 못했습니다. 같은 진단 기록에는 Streamlit 저장소·main 연결과 배포 SHA·정상 실행 미확인도 남아 있습니다. [당시 상세 진단과 데이터 보존 우선순위](release_readiness_post149_20261102.md#운영-배포-상태-2026-11-04-진단)
+
+위 내용은 시점이 고정된 운영 기록입니다. 현재 Railway 운영 상태는 미확인입니다. 당시에는 v0.4.0 Release 발행과 운영 재배포를 보류했습니다.
 
 ## 이력서용 프로젝트 요약
 
@@ -83,7 +88,7 @@ Python, FastAPI, PostgreSQL, SQLAlchemy, Alembic, Redis, Celery, Airflow 3.3.0, 
 
 최신 공식 Release는 [v0.3.0](https://github.com/psy0635-ctrl/catalogguard-lite/releases/tag/v0.3.0)이며, 2026-11-02 확인 기준 공식 main은 [`b5f7ed560dfce4b19c611bccbfe5ce9735483b52`](https://github.com/psy0635-ctrl/catalogguard-lite/commit/b5f7ed560dfce4b19c611bccbfe5ce9735483b52)입니다. 그 이후의 미출시 변경으로 관계 행 명시 저장, schema-aware `/ready`, CSV/XLSX Web ETL·Preflight, Golden 회귀, [상태 필터(PR #138)](#상품-동기화-차이-상태별-필터pr-138), [개인정보 출력 보호 Version 18(PR #142)](#개인정보-출력-보호-version-18pr-142), [전체 CSV(PR #144)](#628-상품-동기화-차이-전체-csv-다운로드-mvp-pr-144), JSON 무결성 보고서(PR #146)와 [오프라인 검증기(PR #149)](#630-오프라인-무결성-검증기-pr-149)가 포함됐습니다. [새 main Push CI](https://github.com/psy0635-ctrl/catalogguard-lite/actions/runs/41403060834)는 **5/5 completed / success**이며 최신 전체 pytest 건수는 이 문서에서 새로 주장하지 않습니다. `INSPECTION_VERSION = "18"`, Alembic single head `20260915_0020`, FastAPI 버전 `0.1.0`은 서로 다른 버전 기준입니다.
 
-이전 PR별 SHA·테스트 수치는 당시 기록으로 보존합니다. main 병합은 새 Release 발행이나 운영 배포 확인을 뜻하지 않습니다. v0.3.0 대비 **68개 커밋·112개 변경 파일(신규 18, 수정 94)**의 범위와 조건부 마이너 Release 제안은 [별도 준비 상태 분석](release_readiness_post149_20261102.md)에 정리했습니다. 현재 Railway·Streamlit 배포 SHA는 미확인입니다.
+이전 PR별 SHA·테스트 수치는 당시 기록으로 보존합니다. main 병합은 새 Release 발행이나 운영 배포 확인을 뜻하지 않습니다. 당시 v0.3.0 대비 **68개 커밋·112개 변경 파일(신규 18, 수정 94)**의 범위와 조건부 마이너 Release 제안은 [별도 준비 상태 분석](release_readiness_post149_20261102.md)에 정리했습니다. 현재 Railway·Streamlit 배포 SHA는 미확인입니다.
 
 XLSX는 Web multipart에서만 지원합니다. 정확히 하나의 visible worksheet를 요구하고 formula·macro·external link·merged cell과 과도한 resource 사용을 제한하며, CLI·S3·HTTP feed·Airflow는 계속 CSV-only입니다. 처음에는 XLSX 의존성이 최상위 import로 Airflow runtime까지 전파되는 compatibility regression을 격리 Airflow CI smoke에서 발견했지만, XLSX 경로에서만 불러오는 lazy import로 수정해 CSV-only Airflow 경계와 기존 runtime을 보존했습니다.
 
